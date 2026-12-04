@@ -123,7 +123,7 @@ Send a query request (`query` required, `top_k` defaults to `5`):
 ```bash
 curl -X POST http://localhost:8000/query \
   -H "Content-Type: application/json" \
-  -H "X-API-Key: your-api-key" \
+  -H "X-API-Key: $DEV_DOCS_API_KEY" \
   -d '{"query": "How does X-API-Key authentication work with secrets.compare_digest?", "top_k": 3}'
 ```
 
