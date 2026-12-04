@@ -1,4 +1,5 @@
 import re
+from collections import Counter
 
 import numpy as np
 
@@ -149,3 +150,48 @@ class NumpyRetriever:
             chunks=target_chunks,
             top_k=top_k,
         )
+
+
+def _tokenize(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9_]+", text.lower())
+
+
+class TfidfEmbedder:
+    """Deterministic pure-NumPy TF-IDF embedder for local retrieval."""
+
+    def __init__(self, chunks: list[DocumentChunk]) -> None:
+        tokenized_docs = [_tokenize(chunk.text) for chunk in chunks]
+        vocab_set = sorted({tok for doc in tokenized_docs for tok in doc})
+        self.vocab: dict[str, int] = {tok: idx for idx, tok in enumerate(vocab_set)}
+        num_docs = len(tokenized_docs)
+
+        df = np.zeros(len(self.vocab), dtype=np.float32)
+        for doc in tokenized_docs:
+            for tok in set(doc):
+                df[self.vocab[tok]] += 1.0
+
+        self.idf = np.log((num_docs + 1.0) / (df + 1.0)) + 1.0
+
+    def embed_text(self, text: str) -> np.ndarray:
+        """Embed a single text string into an L2-normalized TF-IDF vector."""
+        vec = np.zeros(len(self.vocab), dtype=np.float32)
+        tokens = _tokenize(text)
+        if not tokens or not self.vocab:
+            return vec
+        counts = Counter(tokens)
+        total = float(len(tokens))
+        for tok, count in counts.items():
+            idx = self.vocab.get(tok)
+            if idx is not None:
+                tf = count / total
+                vec[idx] = tf * float(self.idf[idx])
+        norm = float(np.linalg.norm(vec))
+        if norm > 0.0:
+            vec = vec / norm
+        return vec
+
+    def embed_corpus(self, chunks: list[DocumentChunk]) -> np.ndarray:
+        """Embed a list of DocumentChunks into a 2D float32 matrix."""
+        if not chunks:
+            return np.zeros((0, len(self.vocab)), dtype=np.float32)
+        return np.vstack([self.embed_text(c.text) for c in chunks]).astype(np.float32)

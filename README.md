@@ -1,17 +1,17 @@
 # DevDocs AI v2
 
 [![CI](https://github.com/AnasSayed27/DevDocs_AI-v2/actions/workflows/ci.yml/badge.svg)](https://github.com/AnasSayed27/DevDocs_AI-v2/actions/workflows/ci.yml)
-![Tests](https://img.shields.io/badge/pytest-8%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/pytest-17%20passed-brightgreen)
 ![OWASP](https://img.shields.io/badge/OWASP-LLM01%20Delimited-blue)
 ![Auth](https://img.shields.io/badge/Auth-X--API--Key%20(HMAC%20constant--time)-blue)
 
 A custom, zero-vector-DB Retrieval-Augmented Generation (RAG) microservice built from scratch with pure NumPy, Pydantic v2, and FastAPI.
 
 - **Architecture & Trade-offs:** See **[`docs/DECISIONS.md`](docs/DECISIONS.md)**
-- **Test & Lint Status (verified locally):** `pytest` **8 passed** (`tests/`), `ruff check .` passed, `mypy .` passed (12 source files)
+- **Test & Lint Status (verified locally):** `pytest` **17 passed** (`tests/`), `ruff check .` passed, `mypy .` passed (13 source files), `gitleaks detect --no-banner` passed
 - **Security Controls (`src/security.py`):**
-  - **OWASP LLM01 Prompt Injection Delimiters:** `wrap_prompt` / `wrap_user_input` escapes XML/HTML characters (`html.escape(..., quote=False)`) and wraps untrusted queries in `<user_input>...</user_input>` tags.
-  - **`X-API-Key` Constant-Time Verification:** `verify_api_key` validates keys via `secrets.compare_digest` and raises HTTP `401` on mismatch *(implemented & unit-tested in `src/security.py`; not yet wired as a FastAPI dependency on `POST /query` in `src/api.py`)*.
+  - **OWASP LLM01 Prompt Injection Delimiters:** `wrap_prompt` / `wrap_user_input` escapes XML/HTML characters (`html.escape(..., quote=False)`) and wraps untrusted queries in `<user_input>...</user_input>` tags inside `RAGGenerator._format_prompt`.
+  - **`X-API-Key` Constant-Time Verification:** `verify_api_key` validates keys via `secrets.compare_digest` and fails closed with HTTP `401` on missing/invalid keys or unset `DEV_DOCS_API_KEY` / `API_KEY` on `POST /query` and `POST /ingest`.
 
 ---
 
@@ -24,15 +24,15 @@ Client Request (POST /query, QueryRequest)
   │      • verify_api_key (X-API-Key via secrets.compare_digest)
   │      • wrap_user_input (OWASP LLM01 <user_input> delimiter + escaping)
   │
-  ├──► [Retrieval — src/retriever.py]  (currently _mock_retrieve stub in src/api.py)
+  ├──► [Retrieval — src/retriever.py]  (loaded at startup from docs/*.md + POST /ingest)
   │      • MarkdownChunker (header-aware ## splitting)
-  │      • NumpyRetriever (pure NumPy cosine similarity, zero-vector guard, [-1, 1] clip)
+  │      • TfidfEmbedder + NumpyRetriever (pure NumPy cosine similarity, zero-vector guard, [-1, 1] clip)
   │
   └──► [Grounded Generation — src/generator.py]
          ├── max(similarity_score) < 0.3 (SIMILARITY_THRESHOLD)
          │     └──► Abstain: "I do not have enough context to answer"
          └── max(similarity_score) >= 0.3
-               └──► Gemini (gemini-3.5-flash-lite via google-genai, or _MockGenAIClient fallback)
+               └──► Gemini (gemini-3.5-flash-lite via google-genai, or explicit MOCK_LLM=1 offline mode)
                       └──► GenerationResponse (answer + source#header citations)
 ```
 
@@ -54,7 +54,7 @@ Measured locally via `python -m scripts.benchmark` running [`MarkdownChunker`](s
 > **Abstention & Failure Analysis:**
 > - **False abstentions (`4/25` in-domain queries):** Even when `NumpyRetriever` ranked the correct chunk #1 (`Hit@1 = 1.000`), short paraphrased queries (`0.1915`–`0.2786` TF-IDF cosine similarity) fell below `SIMILARITY_THRESHOLD = 0.3` (`"When does RAGGenerator abstain instead of calling the LLM?"` at `0.1915`, `"How do I configure database connection pooling?"` at `0.2256`, `"How does MarkdownChunker split documentation sections?"` at `0.2780`, `"Which HTTP status code is returned for burst traffic throttling?"` at `0.2786`).
 > - **Missed OOD abstention (`1/5` OOD queries):** `"What was the company revenue in Q4 2025?"` scored `0.3238` due to unigram overlap on common function words without stop-word filtering; the other 4 OOD probes scored `0.1742`–`0.2727` and abstained cleanly.
-> - **Scope note:** [`scripts/benchmark.py`](scripts/benchmark.py) exercises the real retrieval, evaluation, and abstention modules over an in-script 5-doc corpus using pure-NumPy TF-IDF (`_StubGenAIClient` only after threshold pass); `src/api.py` itself still uses `_mock_retrieve` until a live corpus/embedder is wired into `POST /query`.
+> - **Scope note:** [`scripts/benchmark.py`](scripts/benchmark.py) exercises the real retrieval, evaluation, and abstention modules over an in-script 5-doc corpus using pure-NumPy TF-IDF (`_StubGenAIClient` only after threshold pass); [`src/api.py`](src/api.py) runs the live `MarkdownChunker` + `TfidfEmbedder` + `NumpyRetriever` pipeline over `docs/*.md` and dynamically ingested documents.
 
 ---
 
@@ -75,26 +75,38 @@ Engineered across five incremental delivery slices without external vector datab
   - **Phase 5 `X-API-Key` crypto:** `verify_api_key` performs constant-time key verification using `secrets.compare_digest` and raises HTTP `401` on mismatch to prevent timing side-channel leaks.
 - **Slice 5 — CI/CD & Container Hardening (`Dockerfile`, `.github/workflows/ci.yml`)**
   - **Non-root container:** Built on `python:3.12-slim` and executes Uvicorn as an unprivileged `appuser`.
-  - **Automated quality & security gates:** GitHub Actions CI runs `pytest`, `ruff`, `mypy`, `pip-audit`, and Trivy (`vuln` and `secret` scanners) on pushes to `main`.
+  - **Automated quality & security gates:** GitHub Actions CI runs `pytest`, `ruff`, `mypy`, `pip-audit`, Trivy (`vuln` and `secret` scanners), and `gitleaks` on pushes to `main`.
 
-> **Implementation note:** `src/retriever.py`, `src/security.py`, `src/generator.py`, and `src/eval.py` are implemented and unit-tested as standalone modules; `src/api.py` currently exposes the `POST /query` endpoint wired to `RAGGenerator` with a Slice 2 `_mock_retrieve` stub and an automatic `_MockGenAIClient` fallback when `GEMINI_API_KEY` is unset.
+> **Implementation note:** `src/api.py` loads `docs/*.md` at startup via FastAPI `lifespan`, supports dynamic indexing via `POST /ingest`, enforces `X-API-Key` auth on `POST /query` and `POST /ingest`, exposes unauthenticated `GET /health`, and uses `MOCK_LLM=1` only when explicitly enabled for offline testing.
 
 ---
 
 ## Quickstart Instructions
 
-Build and run the hardened non-root Docker container:
+Copy `.env.example` to `.env`, set `DEV_DOCS_API_KEY` and `GEMINI_API_KEY` (or `MOCK_LLM=1` for offline testing), and launch with Docker Compose:
+
+```bash
+cp .env.example .env
+docker compose up --build
+```
+
+Or run the hardened non-root Docker container directly:
 
 ```bash
 docker build -t devdocs-ai .
-docker run -p 8000:8000 devdocs-ai
+docker run -p 8000:8000 \
+  -e DEV_DOCS_API_KEY="your-api-key" \
+  -e GEMINI_API_KEY="your-gemini-key" \
+  devdocs-ai
 ```
 
-To enable live Gemini generation instead of the built-in mock client fallback, pass `GEMINI_API_KEY`:
+### Interactive Swagger `/docs` Walkthrough
 
-```bash
-docker run -p 8000:8000 -e GEMINI_API_KEY="your-api-key" devdocs-ai
-```
+1. Open `http://localhost:8000/docs` in your browser.
+2. Click **Authorize** (top right), enter your `DEV_DOCS_API_KEY` value for `X-API-Key`, and click **Authorize**.
+3. Call `GET /health` (unauthenticated) to verify `{"status": "ok", "indexed_chunks": ...}`.
+4. Optional: Use `POST /ingest` (`{"content": "# Custom\n\n## Topic\nDetails...", "source": "docs/custom.md"}`) to dynamically add new Markdown docs.
+5. Use `POST /query` (`{"query": "How does X-API-Key authentication work?", "top_k": 5}`) to retrieve chunks and generate grounded answers with citations.
 
 ---
 
@@ -111,16 +123,17 @@ Send a query request (`query` required, `top_k` defaults to `5`):
 ```bash
 curl -X POST http://localhost:8000/query \
   -H "Content-Type: application/json" \
-  -d '{"query": "How does authentication work?", "top_k": 5}'
+  -H "X-API-Key: your-api-key" \
+  -d '{"query": "How does X-API-Key authentication work with secrets.compare_digest?", "top_k": 3}'
 ```
 
 Example response (`GenerationResponse`):
 
 ```json
 {
-  "answer": "Authentication is handled via JWT tokens and API keys as documented in the architecture guide.",
+  "answer": "Protected endpoints (POST /query and POST /ingest) require an X-API-Key HTTP header verified in constant time using secrets.compare_digest, failing closed with HTTP 401 if unset or invalid [1].",
   "citations": [
-    "docs/architecture.md#Authentication"
+    "docs/auth.md#X-API-Key Authentication"
   ]
 }
 ```
@@ -144,20 +157,26 @@ mypy .
 
 ```text
 .
-├── .github/workflows/ci.yml   # CI pipeline (pytest, ruff, mypy, pip-audit, Trivy)
+├── .github/workflows/ci.yml   # CI pipeline (pytest, ruff, mypy, pip-audit, Trivy, Gitleaks)
 ├── data/golden_qs.json        # Golden QA evaluation pairs
-├── docs/DECISIONS.md          # Cold-written architecture trade-offs
+├── docs/
+│   ├── architecture.md        # System components, request flow, and dynamic ingestion
+│   ├── auth.md                # X-API-Key auth, prompt delimiting, and error sanitization
+│   ├── deployment.md          # Docker, Docker Compose, and CI/CD guide
+│   └── DECISIONS.md           # Cold-written architecture trade-offs
 ├── scripts/
 │   └── benchmark.py           # Reproducible pure-NumPy TF-IDF RAG & abstention benchmark
 ├── src/
-│   ├── api.py                 # FastAPI app and POST /query endpoint
+│   ├── api.py                 # FastAPI app (GET /health, POST /ingest, POST /query)
 │   ├── eval.py                # Hit@1, Hit@3, MRR, and latency evaluation harness
 │   ├── generator.py           # Grounded Gemini generator + similarity abstention
-│   ├── retriever.py           # MarkdownChunker & pure NumPy NumpyRetriever
+│   ├── retriever.py           # MarkdownChunker, TfidfEmbedder & pure NumPy NumpyRetriever
 │   ├── schemas.py             # Pydantic v2 data contracts
 │   └── security.py            # Constant-time API key check & OWASP LLM01 delimiter
 ├── tests/                     # Unit and API tests per slice
-├── Dockerfile                 # Non-root python:3.12-slim image
+├── .env.example               # Template for DEV_DOCS_API_KEY, GEMINI_API_KEY, MOCK_LLM
+├── docker-compose.yml         # One-command local Docker Compose launch
+├── Dockerfile                 # Non-root python:3.12-slim image with HEALTHCHECK
 ├── Makefile                   # Slice lock/check/close/reset workflow helpers
 ├── pyproject.toml             # Pytest and Ruff configuration
 └── requirements.txt           # Pinned runtime and dev/security dependencies
